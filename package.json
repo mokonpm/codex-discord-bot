@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node src/bot.js",
-    "check": "node --check src/bot.js && node --check src/message.js",
+    "deploy:commands": "node scripts/deploy-commands.js",
+    "check": "node --check src/bot.js && node --check src/commands.js && node --check src/message.js && node --check scripts/deploy-commands.js",
     "test": "node --test"
   },
   "engines": {

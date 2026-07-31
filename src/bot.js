@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits } from "discord.js";
+import { Client, GatewayIntentBits, Partials } from "discord.js";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -38,8 +38,10 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.DirectMessages,
     GatewayIntentBits.MessageContent,
   ],
+  partials: [Partials.Channel],
 });
 
 const queue = [];
@@ -73,6 +75,45 @@ async function sendLong(message, text) {
   }
 }
 
+function messageResponder(message) {
+  return {
+    async start() {
+      await message.channel.sendTyping();
+      return setInterval(() => void message.channel.sendTyping(), 8_000);
+    },
+    async send(text) {
+      await sendLong(message, text);
+    },
+  };
+}
+
+function interactionResponder(interaction) {
+  return {
+    async start() {
+      if (!interaction.deferred && !interaction.replied) {
+        await interaction.deferReply();
+      }
+      return null;
+    },
+    async send(text) {
+      const chunks = splitMessage(text);
+      const payload = (content) => ({
+        content,
+        allowedMentions: { parse: [] },
+      });
+
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(payload(chunks[0]));
+      } else {
+        await interaction.reply(payload(chunks[0]));
+      }
+      for (const content of chunks.slice(1)) {
+        await interaction.followUp(payload(content));
+      }
+    },
+  };
+}
+
 function statusText() {
   const lines = [];
   if (activeJob) {
@@ -96,10 +137,15 @@ async function runNext() {
 
   const job = queue.shift();
   activeJob = { ...job, startedAt: Date.now(), child: null };
-  await job.message.channel.sendTyping();
-  const typingTimer = setInterval(() => {
-    void job.message.channel.sendTyping();
-  }, 8_000);
+  let typingTimer = null;
+  try {
+    typingTimer = await job.responder.start();
+  } catch (error) {
+    console.error("Could not acknowledge a queued job:", error);
+    activeJob = null;
+    void runNext();
+    return;
+  }
 
   const tempDir = await mkdtemp(path.join(tmpdir(), "discord-codex-"));
   const finalOutput = path.join(tempDir, "final.txt");
@@ -130,7 +176,7 @@ async function runNext() {
   });
 
   child.on("error", async (error) => {
-    clearInterval(typingTimer);
+    if (typingTimer) clearInterval(typingTimer);
     lastJob = {
       id: job.id,
       state: "failed to start",
@@ -141,14 +187,16 @@ async function runNext() {
       error?.code === "ENOENT"
         ? "I can't find the Codex command. Set `CODEX_BIN` in `.env` to its full path, then restart me."
         : "I couldn't start Codex. Check the bot logs and try again.";
-    await job.message.reply(detail);
+    await job.responder.send(detail).catch((replyError) => {
+      console.error("Could not send the start failure response:", replyError);
+    });
     await rm(tempDir, { recursive: true, force: true });
     void runNext();
   });
 
   child.on("close", async (code, signal) => {
     if (!activeJob || activeJob.id !== job.id) return;
-    clearInterval(typingTimer);
+    if (typingTimer) clearInterval(typingTimer);
     const duration = elapsed(activeJob.startedAt);
     const wasCancelled = activeJob.cancelRequested;
     activeJob = null;
@@ -172,13 +220,15 @@ async function runNext() {
     lastJob = { id: job.id, state, duration };
 
     if (answer) {
-      await sendLong(job.message, answer);
+      await job.responder.send(answer);
     } else if (wasCancelled) {
-      await job.message.reply("Cancelled.");
+      await job.responder.send("Cancelled.");
     } else if (code === 0) {
-      await job.message.reply("Done.");
+      await job.responder.send("Done.");
     } else {
-      await job.message.reply("I couldn't complete that. Check the bot logs and try again.");
+      await job.responder.send(
+        "I couldn't complete that. Check the bot logs and try again.",
+      );
     }
     await rm(tempDir, { recursive: true, force: true });
     void runNext();
@@ -228,33 +278,69 @@ client.on("messageCreate", async (message) => {
     return;
   }
 
-  const job = { id: nextJobId++, prompt, message };
+  const job = {
+    id: nextJobId++,
+    prompt,
+    responder: messageResponder(message),
+  };
   queue.push(job);
   void runNext();
 });
 
 client.on("interactionCreate", async (interaction) => {
-  if (!interaction.isChatInputCommand() || interaction.commandName !== "ping") {
-    return;
-  }
+  if (!interaction.isChatInputCommand()) return;
 
-  const startedAt = Date.now();
-  await interaction.reply("Pong!");
-  await interaction.editReply(
-    `Pong! ${Date.now() - startedAt}ms response time, ${client.ws.ping}ms gateway latency.`,
-  );
+  try {
+    if (allowedUsers.size > 0 && !allowedUsers.has(interaction.user.id)) {
+      await interaction.reply("You are not allowed to control this Codex bot.");
+      return;
+    }
+
+    if (interaction.commandName === "ping") {
+      const startedAt = Date.now();
+      await interaction.reply("Pong!");
+      await interaction.editReply(
+        `Pong! ${Date.now() - startedAt}ms response time, ${client.ws.ping}ms gateway latency.`,
+      );
+      return;
+    }
+
+    if (interaction.commandName === "ask") {
+      if (queue.length >= maxQueueSize) {
+        await interaction.reply("The Codex queue is full. Try again later.");
+        return;
+      }
+      const prompt = interaction.options.getString("prompt", true).trim();
+      // Acknowledge immediately, even when another job is ahead in the queue.
+      // Omitting response flags keeps this deferred response public.
+      await interaction.deferReply();
+      const job = {
+        id: nextJobId++,
+        prompt,
+        responder: interactionResponder(interaction),
+      };
+      queue.push(job);
+      void runNext();
+      return;
+    }
+  } catch (error) {
+    console.error(`Failed to handle /${interaction.commandName}:`, error);
+    const message = "I couldn't handle that command. Check the bot logs and try again.";
+    try {
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(message);
+      } else {
+        await interaction.reply(message);
+      }
+    } catch (replyError) {
+      console.error("Could not send the interaction error response:", replyError);
+    }
+  }
 });
 
-client.once("clientReady", async () => {
-  await client.application.commands.set([
-    {
-      name: "ping",
-      description: "Check whether the bot is online and measure its latency.",
-    },
-  ]);
+client.once("clientReady", () => {
   console.log(`Logged in as ${client.user.tag}`);
   console.log(`Codex workspace: ${workspace}`);
-  console.log("Registered slash command: /ping");
 });
 
 client.login(token);
